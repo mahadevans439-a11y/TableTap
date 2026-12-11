@@ -4,7 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Shop ordering</title>
-<meta name="claude:search" content="Ordering app for a food shop. Customers scan the code on their table or type the table number, pick items, and send the order. Staff use a counter screen to take orders, an orders screen to mark them ready or served, and a menu screen to add, price, and hide items. Mobile-first, with a mustard accent. Also known as a restaurant POS, QR menu, or table ordering system.">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;700;800&display=swap">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
@@ -169,34 +168,74 @@ nav a.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 <canvas id="cv" hidden></canvas>
 <script>
 const $ = id => document.getElementById(id);
-const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&", "<": "<", ">": ">", '"': """, "'": "'"})[c]);
 const STATUS = {new: "Received. We are preparing it.", ready: "Ready. Staff are bringing it to your table.", served: "Served. Enjoy your meal!"};
 const STAFF = ["counter", "orders", "admin"];
 const VIEWS = ["start", "menu", "review", "done", ...STAFF];
+const MENU_KEY = "shop_ordering_menu";
+const ORDERS_KEY = "shop_ordering_orders";
 const carts = {table: {}, counter: {}};
-let menu = [], byId = {}, table = null, db = null, canEdit = null, counterCat = null;
-let unwatch = null, stopBoard = null, boardTimer = 0, stream = null, scanning = false;
+let menu = [], byId = {}, orders = [], table = null, counterCat = null;
+let activeOrderCode = null, stream = null, scanning = false;
 const cx = $("cv").getContext("2d", {willReadFrequently: true});
 const note = msg => { $("note").textContent = msg; };
-const ready = new Promise(r => (document.readyState === "complete" ? r() : addEventListener("load", r)));
-const dbReady = ready.then(() => window.claude && window.claude.use("db")).catch(() => null).then(d => (db = d || null));
-ready.then(async () => {
-  let v = null;
-  try { const u = window.claude && await window.claude.use("user"); if (u) v = await u.canEdit(); } catch (e) { v = null; }
-  canEdit = v;
-  $("adminTab").hidden = v === false;
-});
-dbReady.then(() => {
-  if (!db) return;
-  db.collection("menu").onSnapshot(snap => {
-    menu = snap.docs.map(d => {
-      const o = d.data() || {};
-      return {id: d.id, name: String(o.name || ""), cat: String(o.cat || "Other"), price: Number(o.price) || 0, available: o.available !== false};
-    }).sort((a, b) => a.cat.localeCompare(b.cat) || a.name.localeCompare(b.name));
-    byId = Object.fromEntries(menu.map(m => [m.id, m]));
-    renderTableMenu(); renderCounter(); renderAdmin(); updateBar();
-  }, () => note("The menu can’t be reached right now."));
-});
+
+function loadMenu() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MENU_KEY) || "[]");
+    menu = (Array.isArray(raw) ? raw : []).map(o => ({
+      id: String(o.id || ""),
+      name: String(o.name || ""),
+      cat: String(o.cat || "Other"),
+      price: Number(o.price) || 0,
+      available: o.available !== false
+    })).sort((a, b) => a.cat.localeCompare(b.cat) || a.name.localeCompare(b.name));
+  } catch (e) {
+    menu = [];
+  }
+  byId = Object.fromEntries(menu.map(m => [m.id, m]));
+}
+
+function saveMenu() {
+  try {
+    localStorage.setItem(MENU_KEY, JSON.stringify(menu));
+  } catch (e) {
+    note("Couldn't save menu to browser storage.");
+  }
+  loadMenu();
+  renderTableMenu();
+  renderCounter();
+  renderAdmin();
+  updateBar();
+}
+
+function loadOrders() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ORDERS_KEY) || "[]");
+    orders = Array.isArray(raw) ? raw : [];
+  } catch (e) {
+    orders = [];
+  }
+}
+
+function saveOrders() {
+  try {
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+  } catch (e) {
+    note("Couldn't save orders to browser storage.");
+  }
+  loadOrders();
+  renderOrders();
+  syncActiveOrder();
+}
+
+function syncActiveOrder() {
+  if (!activeOrderCode) return;
+  const o = orders.find(x => x.id === activeOrderCode);
+  if (o && Object.hasOwn(STATUS, o.status)) {
+    $("status").textContent = STATUS[o.status];
+  }
+}
 
 function live(id) { const m = byId[id]; return m && m.available ? m : null; }
 function sumOf(mode) {
@@ -221,7 +260,7 @@ function stepRow(m, q) {
 function renderTableMenu() {
   const items = menu.filter(m => m.available);
   const cats = [...new Set(items.map(m => m.cat))];
-  $("cats").innerHTML = cats.map(c => `<div class="cat"><h2>${esc(c)}</h2>${items.filter(m => m.cat === c).map(m => stepRow(m, carts.table[m.id] || 0)).join("")}</div>`).join("") || `<p class="empty">${db ? "The menu isn’t set up yet. Ask staff." : "Loading the menu…"}</p>`;
+  $("cats").innerHTML = cats.map(c => `<div class="cat"><h2>${esc(c)}</h2>${items.filter(m => m.cat === c).map(m => stepRow(m, carts.table[m.id] || 0)).join("")}</div>`).join("") || '<p class="empty">The menu isn’t set up yet. Ask staff.</p>';
 }
 function renderCounter() {
   const items = menu.filter(m => m.available);
@@ -235,6 +274,10 @@ function renderCounter() {
 }
 function renderAdmin() {
   $("adminList").innerHTML = menu.map(m => `<div class="arow"><input data-field="name" data-id="${esc(m.id)}" value="${esc(m.name)}" aria-label="Item name"><div class="r2"><input data-field="cat" data-id="${esc(m.id)}" value="${esc(m.cat)}" aria-label="Category"><input data-field="price" data-id="${esc(m.id)}" type="number" min="0" step="1" value="${m.price}" aria-label="Price"></div><div class="r2"><button data-act="toggle" data-id="${esc(m.id)}">${m.available ? "Hide from menu" : "Show on menu"}</button><button data-act="del" data-id="${esc(m.id)}">Delete</button></div></div>`).join("") || '<p class="empty">No items yet. Add your first item above.</p>';
+}
+function renderOrders() {
+  const open = orders.filter(o => o.status !== "served").sort((a, b) => (a.time || 0) - (b.time || 0));
+  $("tickets").innerHTML = open.length ? open.map(ticket).join("") : '<p class="empty">No open orders. New orders appear here.</p>';
 }
 function updateBar() {
   const {n, s} = sumOf("table");
@@ -250,6 +293,7 @@ function show(id) {
   for (const a of $("nav").querySelectorAll("a[data-v]")) a.classList.toggle("on", a.dataset.v === id);
   if (id === "menu") renderTableMenu();
   if (id === "counter") renderCounter();
+  if (id === "orders") renderOrders();
   if (id === "admin") renderAdmin();
   updateBar();
   window.scrollTo(0, 0);
@@ -265,63 +309,30 @@ function goTable(t) {
   note("");
   show("menu");
 }
-function stopBoardWatch() {
-  clearTimeout(boardTimer);
-  if (stopBoard) stopBoard();
-  stopBoard = null;
-}
 function route() {
-  stopBoardWatch();
   const h = location.hash.slice(1);
   const t = h.startsWith("table-") ? tableFrom(h.slice(6)) : null;
   if (t) return goTable(t);
-  if (h === "admin" && canEdit === false) { note("Only the shop admin can change the menu."); location.hash = "staff"; return; }
   if (h === "staff") return show("counter");
-  if (h === "orders") { show("orders"); return watchBoard(); }
+  if (h === "orders") return show("orders");
   if (h === "admin") return show("admin");
   show("start");
 }
-function watchBoard() {
-  dbReady.then(() => {
-    if (location.hash !== "#orders") return;
-    if (!db) return note("Orders need shared storage. Open this page from its claude.ai link.");
-    boardTimer = setTimeout(() => note("Orders can’t be reached yet. The list may be out of date."), 10000);
-    stopBoard = db.collection("orders").where("status", "!=", "served").orderBy("time", "asc").limit(200).onSnapshot(snap => {
-      if (!snap.metadata.fromCache) { clearTimeout(boardTimer); note(""); }
-      $("tickets").innerHTML = snap.docs.length ? snap.docs.map(ticket).join("") : '<p class="empty">No open orders. New orders appear here.</p>';
-    }, err => { clearTimeout(boardTimer); note("Couldn’t load orders. " + err.message); });
-  });
-}
-function ticket(s) {
-  const o = s.data() || {};
+function ticket(o) {
   const items = (Array.isArray(o.items) ? o.items : []).filter(Boolean);
   const isNew = o.status === "new";
-  return `<article class="ticket"><div class="t-head"><b>${esc(o.label || "Order")}</b><span>${isNew ? "New" : "Ready"}</span></div><ul>${items.map(it => `<li>${esc(it.qty)} × ${esc(it.name)}</li>`).join("")}</ul><div class="t-foot"><strong>₹${esc(o.total)}</strong><button data-act="mark" data-id="${esc(s.id)}" data-to="${isNew ? "ready" : "served"}">${isNew ? "Mark ready" : "Mark served"}</button></div></article>`;
+  return `<article class="ticket"><div class="t-head"><b>${esc(o.label || "Order")}</b><span>${isNew ? "New" : "Ready"}</span></div><ul>${items.map(it => `<li>${esc(it.qty)} × ${esc(it.name)}</li>`).join("")}</ul><div class="t-foot"><strong>₹${esc(o.total)}</strong><button data-act="mark" data-id="${esc(o.id)}" data-to="${isNew ? "ready" : "served"}">${isNew ? "Mark ready" : "Mark served"}</button></div></article>`;
 }
-async function write(fn, ok) {
-  await dbReady;
-  if (!db) return note("Changes need shared storage. Open this page from its claude.ai link.");
-  try { await fn(); if (ok) note(ok); }
-  catch (err) { note("Couldn’t save that. " + (err.message || "Try again.")); }
-}
-async function sendOrder(mode, label) {
-  await dbReady;
-  if (!db) throw new Error("Orders need shared storage.");
+function sendOrder(mode, label) {
   const c = carts[mode], items = [];
   for (const id in c) { const m = live(id); if (m) items.push({name: m.name, qty: c[id], price: m.price}); }
   if (!items.length) throw new Error("Add something first.");
   const total = items.reduce((s, x) => s + x.qty * x.price, 0);
   const code = Math.random().toString(36).slice(2, 8).toUpperCase().padEnd(6, "X");
-  await db.collection("orders").doc(code).set({label, items, total, status: "new", source: mode, time: Date.now()});
+  orders.push({id: code, label, items, total, status: "new", source: mode, time: Date.now()});
+  saveOrders();
   for (const id in c) delete c[id];
   return code;
-}
-function watchOrder(code) {
-  if (unwatch) unwatch();
-  unwatch = db.doc("orders/" + code).onSnapshot(snap => {
-    const s = snap.data() && snap.data().status;
-    if (Object.hasOwn(STATUS, s)) $("status").textContent = STATUS[s];
-  }, () => { $("status").textContent = "Status can’t be reached right now."; });
 }
 async function scan() {
   if (scanning || stream) return stopScan();
@@ -373,13 +384,24 @@ document.addEventListener("click", e => {
     return updateBar();
   }
   if (act === "cat") { counterCat = b.dataset.v; return renderCounter(); }
-  if (act === "mark") return write(() => db.doc("orders/" + id).update({status: b.dataset.to}));
-  if (act === "toggle") return write(() => db.doc("menu/" + id).update({available: !byId[id].available}));
+  if (act === "mark") {
+    const o = orders.find(x => x.id === id);
+    if (o) { o.status = b.dataset.to; saveOrders(); }
+    return;
+  }
+  if (act === "toggle") {
+    const m = menu.find(x => x.id === id);
+    if (m) { m.available = !m.available; saveMenu(); }
+    return;
+  }
   if (act === "del") {
     if (!b.dataset.sure) { b.dataset.sure = "1"; b.textContent = "Tap again to delete"; return; }
-    return write(() => db.doc("menu/" + id).delete(), "Item deleted.");
+    menu = menu.filter(x => x.id !== id);
+    saveMenu();
+    note("Item deleted.");
   }
 });
+
 document.addEventListener("change", e => {
   const f = e.target.closest("[data-field]");
   if (!f) return;
@@ -387,20 +409,27 @@ document.addEventListener("change", e => {
   let v = f.value.trim();
   if (field === "price") v = Math.max(0, Math.round(Number(v)) || 0);
   else if (!v) return note("That can’t be empty.");
-  write(() => db.doc("menu/" + id).update({[field]: v}), "Saved.");
+  const m = menu.find(x => x.id === id);
+  if (m) { m[field] = v; saveMenu(); note("Saved."); }
 });
+
 $("addForm").onsubmit = e => {
   e.preventDefault();
   const f = e.target;
   const name = $("aName").value.trim(), cat = $("aCat").value.trim();
   const price = Math.max(0, Math.round(Number($("aPrice").value)) || 0);
   if (!name || !cat) return note("Add a name and a category.");
-  write(async () => { await db.collection("menu").add({name, cat, price, available: true}); f.reset(); }, "Item added.");
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  menu.push({id, name, cat, price, available: true});
+  saveMenu();
+  f.reset();
+  note("Item added.");
 };
-$("cplace").onclick = async () => {
+
+$("cplace").onclick = () => {
   $("cplace").disabled = true;
   try {
-    const code = await sendOrder("counter", $("clabel").value.trim().slice(0, 24) || "Counter");
+    const code = sendOrder("counter", $("clabel").value.trim().slice(0, 24) || "Counter");
     $("clabel").value = "";
     note("Order " + code + " sent to the kitchen.");
   } catch (err) {
@@ -408,6 +437,7 @@ $("cplace").onclick = async () => {
   }
   renderCounter();
 };
+
 $("toReview").onclick = () => {
   $("lines").innerHTML = cartLines("table", false);
   $("total").textContent = "₹" + sumOf("table").s;
@@ -415,14 +445,15 @@ $("toReview").onclick = () => {
 };
 $("back").onclick = () => show("menu");
 $("again").onclick = () => show("menu");
-$("send").onclick = async () => {
+
+$("send").onclick = () => {
   $("send").disabled = true;
   try {
-    const code = await sendOrder("table", "Table " + table);
+    const code = sendOrder("table", "Table " + table);
+    activeOrderCode = code;
     $("code").textContent = code;
     $("doneTable").textContent = table;
     $("status").textContent = STATUS.new;
-    watchOrder(code);
     note("");
     show("done");
   } catch (err) {
@@ -430,6 +461,7 @@ $("send").onclick = async () => {
   }
   $("send").disabled = false;
 };
+
 $("manual").onsubmit = e => {
   e.preventDefault();
   const t = tableFrom($("tno").value);
@@ -437,7 +469,15 @@ $("manual").onsubmit = e => {
 };
 $("scanBtn").onclick = scan;
 $("chip").onclick = () => show("start");
+
+window.addEventListener("storage", e => {
+  if (e.key === MENU_KEY) { loadMenu(); renderTableMenu(); renderCounter(); renderAdmin(); updateBar(); }
+  if (e.key === ORDERS_KEY) { loadOrders(); renderOrders(); syncActiveOrder(); }
+});
 addEventListener("hashchange", route);
+
+loadMenu();
+loadOrders();
 route();
 </script>
 </body>
